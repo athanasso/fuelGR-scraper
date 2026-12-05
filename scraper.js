@@ -260,6 +260,22 @@ function mergeStation(base, incoming) {
         merged.fuels[k] = v;
       }
     }
+    // f=4 returns a single diesel slot per station (either regular '4' or premium 'dp')
+    if (incoming.fuels.dp && merged.fuels['4'] && (incoming.fuels.dp.date || '') >= (merged.fuels['4'].date || '')) {
+      delete merged.fuels['4'];
+    } else if (incoming.fuels['4'] && merged.fuels.dp && (incoming.fuels['4'].date || '') > (merged.fuels.dp.date || '')) {
+      delete merged.fuels.dp;
+    }
+    // f=2 returns a single high-octane slot per station (u98 and/or u100)
+    if (incoming.fuels['2']) {
+      const f2Date = incoming.fuels['2'].date || '';
+      if (!incoming.fuels.u98 && merged.fuels.u98 && f2Date >= (merged.fuels.u98.date || '')) {
+        delete merged.fuels.u98;
+      }
+      if (!incoming.fuels.u100 && merged.fuels.u100 && f2Date >= (merged.fuels.u100.date || '')) {
+        delete merged.fuels.u100;
+      }
+    }
   }
   if (incoming.price && (!merged.price || incoming.last_updated >= (merged.last_updated || ''))) {
     merged.price = incoming.price;
@@ -457,7 +473,7 @@ async function loadBaseline(stationsMap) {
     if (set.size) knownSellers.set(id, set);
   }
 
-  // 1. Permanent verified seed stations registry (guarantees zero missing stations nationwide)
+  // 1. Permanent verified seed stations registry (metadata + coords only; zero stale prices)
   if (fs.existsSync(SEED_FILE)) {
     try {
       const seed = JSON.parse(fs.readFileSync(SEED_FILE, 'utf8'));
@@ -465,6 +481,9 @@ async function loadBaseline(stationsMap) {
         for (const raw of seed) {
           const s = normalizeBaselineStation(raw);
           if (s?.id) {
+            s.fuels = {};
+            s.price = null;
+            s.last_updated = '';
             stationsMap.set(String(s.id), s);
             loaded++;
           }
@@ -476,7 +495,7 @@ async function loadBaseline(stationsMap) {
     }
   }
 
-  // 2. Overlay previous prices from local output or release
+  // 2. Discover extra stations + known sparse-fuel sellers from previous snapshot (without carrying stale prices)
   let priceSource = null;
   if (fs.existsSync(OUTPUT_FILE)) {
     try {
@@ -486,7 +505,7 @@ async function loadBaseline(stationsMap) {
     }
   }
   if (!priceSource) {
-    console.log('Fetching previous release stations as price baseline...');
+    console.log('Fetching previous release stations for registry & known sellers...');
     priceSource = await fetchJson(RELEASE_STATIONS_URL);
   }
 
@@ -495,13 +514,17 @@ async function loadBaseline(stationsMap) {
       const s = normalizeBaselineStation(raw);
       if (s?.id) {
         const sid = String(s.id);
+        noteSellers(s);
+        // Never pre-populate stale baseline fuels into stationsMap (prevents ghost prices & skipped backfills)
+        s.fuels = {};
+        s.price = null;
+        s.last_updated = '';
         if (!stationsMap.has(sid)) {
           stationsMap.set(sid, s);
           loaded++;
         } else {
           stationsMap.set(sid, mergeStation(stationsMap.get(sid), s));
         }
-        noteSellers(stationsMap.get(sid));
       }
     }
   }

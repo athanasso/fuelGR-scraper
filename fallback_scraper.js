@@ -275,6 +275,7 @@ async function runMinistryBulletinFallback(saveToFile = true) {
     if (!prefData) continue;
 
     s.fuels = s.fuels || {};
+    const prevP = s.p || {};
 
     // 1. Unleaded 95 (f=1)
     if (prefData.unleaded_95) {
@@ -294,19 +295,22 @@ async function runMinistryBulletinFallback(saveToFile = true) {
         price: prefData.diesel,
         date: prefData.date || latestBulletinDate
       };
+      delete s.fuels.dp;
     }
 
     // 3. Unleaded 100 (f=2)
-    if (prefData.unleaded_100 && (s.fuels['2'] || s.fuels?.u100 || s.fuels?.u98)) {
+    if (prefData.unleaded_100 && (s.fuels['2'] || s.fuels.u100 || s.fuels.u98 || prevP.u100 || prevP.u98)) {
       s.fuels['2'] = {
         name: s.fuels['2']?.name || 'Αμόλυβδη 100',
         price: prefData.unleaded_100,
         date: prefData.date || latestBulletinDate
       };
+      delete s.fuels.u98;
+      delete s.fuels.u100;
     }
 
     // 4. LPG (f=6)
-    if (prefData.lpg && s.fuels['6']) {
+    if (prefData.lpg && (s.fuels['6'] || prevP.lpg)) {
       s.fuels['6'] = {
         name: s.fuels['6']?.name || 'Υγραέριο (LPG)',
         price: prefData.lpg,
@@ -314,6 +318,16 @@ async function runMinistryBulletinFallback(saveToFile = true) {
       };
     }
 
+    // 5. Heating Diesel (f=5, winter season)
+    if (prefData.diesel_heating && (s.fuels['5'] || prevP.dh)) {
+      s.fuels['5'] = {
+        name: s.fuels['5']?.name || 'Diesel Θέρμανσης',
+        price: prefData.diesel_heating,
+        date: prefData.date || latestBulletinDate
+      };
+    }
+
+    delete s.p;
     s.last_updated = prefData.date || latestBulletinDate;
     updatedCount++;
   }

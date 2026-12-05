@@ -40,9 +40,23 @@ FUEL_KEYS = ("u95", "u98", "u100", "d", "dp", "dh", "lpg", "cng")
 # diesel product names that are premium / special quality (same API fuel id 4)
 _PREMIUM_DIESEL_RE = re.compile(
     r"v-?\s*power\s*diesel|super\s*diesel|diesel\s*super|ultimate\s*diesel|"
-    r"diesel\s*premium|premium\s*diesel|\bcrystal\b|diesel\s*best|d-?\s*force",
+    r"diesel\s*premium|premium\s*diesel|\bcrystal\b|diesel\s*best|d-?\s*force|\bavio\b",
     re.IGNORECASE,
 )
+
+# Synthetic names inserted by normalizeBaselineStation when converting compact schema
+_PLACEHOLDER_FUEL_NAMES = frozenset({
+    "Unleaded 95",
+    "Unleaded 98",
+    "Unleaded 100",
+    "Diesel",
+    "Diesel Premium",
+    "Heating",
+    "LPG",
+    "CNG",
+})
+MAX_RAW_FUEL_AGE_DAYS = 30
+MAX_PLACEHOLDER_AGE_DAYS = 14
 
 
 def is_premium_diesel_name(name: str) -> bool:
@@ -118,17 +132,118 @@ def fetch_json(url: str, timeout: int = 60):
         return None
 
 
-def extract_prices(raw: dict) -> dict:
+def sanitize_prices(prices: dict) -> dict:
+    """Drop impossible, swapped, or cross-fuel-corrupted prices in-place and return dict."""
+    if not prices:
+        return prices
+
+    # False u95 masquerading (heating oil / LPG / sub-1.55)
+    if "u95" in prices:
+        u95 = prices["u95"]
+        if (
+            ("dh" in prices and abs(u95 - prices["dh"]) < 0.001)
+            or ("lpg" in prices and abs(u95 - prices["lpg"]) < 0.001)
+            or u95 < 1.55
+        ):
+            del prices["u95"]
+
+    # Road diesel masquerading as heating oil / LPG (real road diesel in Greece is >= 1.50)
+    if "d" in prices:
+        d = prices["d"]
+        if (
+            d < 1.50
+            or ("dh" in prices and abs(d - prices["dh"]) < 0.001 and d < 1.55)
+            or ("lpg" in prices and abs(d - prices["lpg"]) < 0.001 and d < 1.55)
+        ):
+            del prices["d"]
+
+    # Legacy d vs dp bugs: exact duplicate or stale high d alongside cheaper live dp
+    if isinstance(prices.get("d"), (int, float)) and isinstance(prices.get("dp"), (int, float)):
+        d_val = float(prices["d"])
+        dp_val = float(prices["dp"])
+        if abs(d_val - dp_val) < 1e-6 or dp_val < d_val - 0.12:
+            del prices["d"]
+
+    # Heating diesel sanity: valid Greek retail dh is 1.10-1.85 and well below road diesel
+    if "dh" in prices:
+        dh = prices["dh"]
+        road_vals = [
+            float(prices[k])
+            for k in ("d", "dp")
+            if isinstance(prices.get(k), (int, float)) and float(prices[k]) >= 1.55
+        ]
+        if dh < 1.10 or dh > 1.85 or (road_vals and dh >= min(road_vals) - 0.15):
+            del prices["dh"]
+
+    # High-octane sanity (e.g. typo 1.199 or 1.599 below u95)
+    u95_ref = prices.get("u95")
+    for hi_key in ("u98", "u100"):
+        if hi_key in prices:
+            v = prices[hi_key]
+            if v < 1.55 or (isinstance(u95_ref, (int, float)) and v < u95_ref - 0.15):
+                del prices[hi_key]
+
+    # LPG sanity (Autogas in Greece is ~0.85-1.65)
+    if "lpg" in prices and (prices["lpg"] < 0.60 or prices["lpg"] > 1.70):
+        del prices["lpg"]
+
+    return prices
+
+
+def _is_stale_raw_fuel(fobj: dict, ref_date: datetime.date | None) -> bool:
+    if ref_date is None:
+        return False
+    dt_s = str(fobj.get("date") or "")[:10]
+    if not dt_s:
+        return False
+    try:
+        age = (ref_date - datetime.date.fromisoformat(dt_s)).days
+    except ValueError:
+        return False
+    max_age = MAX_PLACEHOLDER_AGE_DAYS if str(fobj.get("name") or "") in _PLACEHOLDER_FUEL_NAMES else MAX_RAW_FUEL_AGE_DAYS
+    return age > max_age
+
+
+def extract_prices(raw: dict, reference_date: str | None = None) -> dict:
     prices = {}
+    ref_d = None
+    if reference_date:
+        try:
+            ref_d = datetime.date.fromisoformat(reference_date[:10])
+        except ValueError:
+            ref_d = None
+
     raw_fuels = raw.get("fuels") or {}
+    fresh_fuels: dict[str, dict] = {}
     for fid, fobj in raw_fuels.items():
         if not isinstance(fobj, dict):
             continue
         pr = fobj.get("price")
         if pr is None or float(pr) <= 0:
             continue
-        pr = round(float(pr), 3)
-        fid_s = str(fid)
+        if _is_stale_raw_fuel(fobj, ref_d):
+            continue
+        fresh_fuels[str(fid)] = fobj
+
+    # If f=2 ('2') is present, it is authoritative over older u98/u100 baseline keys
+    f2_obj = fresh_fuels.get("2")
+    f2_date = str((f2_obj or {}).get("date") or "")[:10]
+
+    # If both '4' and 'dp' exist, deixto only serves one f=4 slot; keep the newer one
+    f4_obj = fresh_fuels.get("4")
+    dp_obj = fresh_fuels.get("dp")
+    skip_4 = False
+    skip_dp = False
+    if f4_obj and dp_obj:
+        d4 = str(f4_obj.get("date") or "")[:10]
+        ddp = str(dp_obj.get("date") or "")[:10]
+        if ddp >= d4:
+            skip_4 = True
+        else:
+            skip_dp = True
+
+    for fid_s, fobj in fresh_fuels.items():
+        pr = round(float(fobj["price"]), 3)
 
         # Type 2 is combined 98/100 on fuelgr — split by product name
         if fid_s == "2":
@@ -136,12 +251,22 @@ def extract_prices(raw: dict) -> dict:
                 prices[k] = pr
             continue
 
-        # Type 4 diesel: premium product → dp only; regular → d only
+        if fid_s in ("u98", "u100") and f2_obj:
+            f_date = str(fobj.get("date") or "")[:10]
+            if f_date <= f2_date:
+                continue
+
+        # Type 4 diesel: premium product -> dp only; regular -> d only
         if fid_s == "4":
+            if skip_4:
+                continue
             if is_premium_diesel_name(fobj.get("name", "")):
                 prices["dp"] = pr
             else:
                 prices["d"] = pr
+            continue
+
+        if fid_s == "dp" and skip_dp:
             continue
 
         key = FUEL_KEY_MAP.get(fid_s)
@@ -154,7 +279,9 @@ def extract_prices(raw: dict) -> dict:
             if k in FUEL_KEYS and isinstance(v, (int, float)) and v > 0:
                 prices[k] = round(float(v), 3)
 
-    if not prices and raw.get("price") and raw.get("price") > 0:
+    if not prices and not raw_fuels and raw.get("price") and raw.get("price") > 0:
+        if _is_stale_raw_fuel({"date": raw.get("last_updated"), "name": raw.get("fuel") or raw.get("fuel_type")}, ref_d):
+            return {}
         pr = round(float(raw["price"]), 3)
         ft = str(raw.get("fuel") or raw.get("fuel_type") or "").strip().lower()
         if any(w in ft for w in ["θέρμανσ", "thermans", "heating", "dh"]):
@@ -177,27 +304,7 @@ def extract_prices(raw: dict) -> dict:
         elif pr >= 1.60 and not ft:
             prices["u95"] = pr
 
-    # Sanitize false u95/d masquerading: heating oil or LPG must never corrupt u95 or road diesel
-    if "u95" in prices:
-        if "dh" in prices and abs(prices["u95"] - prices["dh"]) < 0.001:
-            del prices["u95"]
-        elif "lpg" in prices and abs(prices["u95"] - prices["lpg"]) < 0.001:
-            del prices["u95"]
-        elif prices["u95"] < 1.55:
-            del prices["u95"]
-
-    if "d" in prices and "dh" in prices and abs(prices["d"] - prices["dh"]) < 0.001 and prices["d"] < 1.45:
-        del prices["d"]
-
-    # Legacy dual-key bug: same type-4 price was written to both d and dp
-    if (
-        isinstance(prices.get("d"), (int, float))
-        and isinstance(prices.get("dp"), (int, float))
-        and abs(float(prices["d"]) - float(prices["dp"])) < 1e-6
-    ):
-        del prices["d"]
-
-    return prices
+    return sanitize_prices(prices)
 
 
 def normalize_ledger(raw_ledger) -> dict[str, list[dict]]:
@@ -221,16 +328,7 @@ def normalize_ledger(raw_ledger) -> dict[str, list[dict]]:
                 if isinstance(v, (int, float)) and v > 0:
                     row[k] = round(float(v), 3)
 
-            # Sanitize false u95/d masquerading from old buggy fallbacks
-            if "u95" in row:
-                if "dh" in row and abs(row["u95"] - row["dh"]) < 0.001:
-                    del row["u95"]
-                elif "lpg" in row and abs(row["u95"] - row["lpg"]) < 0.001:
-                    del row["u95"]
-                elif row["u95"] < 1.55:
-                    del row["u95"]
-            if "d" in row and "dh" in row and abs(row["d"] - row["dh"]) < 0.001 and row["d"] < 1.45:
-                del row["d"]
+            sanitize_prices(row)
 
             if len(row) > 1:
                 cleaned.append(row)
@@ -473,9 +571,13 @@ def load_previous_reviews(data_dir: Path) -> dict[str, dict]:
 
 
 def append_today(ledger: dict[str, list[dict]], station_id: str, today: str, prices: dict):
-    if not prices:
-        return
     records = ledger.get(station_id, [])
+    if not prices:
+        if records and records[-1].get("date") == today:
+            records.pop()
+            if not records:
+                ledger.pop(station_id, None)
+        return
     row = {"date": today, **prices}
     if records and records[-1].get("date") == today:
         records[-1] = row
@@ -515,22 +617,20 @@ def fill_price_gaps_from_ledger(
         for k in FUEL_KEYS:
             if k in out:
                 continue
+            # Do not cross-fill mutually exclusive single-slot f=4 (d/dp) or f=2 (u98/u100) fuels
+            if k == "d" and "dp" in out:
+                continue
+            if k == "dp" and "d" in out:
+                continue
+            if k == "u98" and "u100" in out:
+                continue
+            if k == "u100" and "u98" in out:
+                continue
             v = rec.get(k)
             if isinstance(v, (int, float)) and v > 0:
                 out[k] = round(float(v), 3)
 
-    # Sanitize false u95/d masquerading: heating oil or LPG must never corrupt u95 or road diesel
-    if "u95" in out:
-        if "dh" in out and abs(out["u95"] - out["dh"]) < 0.001:
-            del out["u95"]
-        elif "lpg" in out and abs(out["u95"] - out["lpg"]) < 0.001:
-            del out["u95"]
-        elif out["u95"] < 1.55:
-            del out["u95"]
-    if "d" in out and "dh" in out and abs(out["d"] - out["dh"]) < 0.001 and out["d"] < 1.45:
-        del out["d"]
-
-    return out
+    return sanitize_prices(out)
 
 
 def sparkline_and_delta(records: list[dict], fuel_key: str, today_price: float):
@@ -601,12 +701,13 @@ def build_master_and_history(
     if lng is not None and not (19.0 <= lng <= 29.0):
         lng = None
 
-    prices = extract_prices(raw)
-    # Don't drop diesel/u100 for one incomplete scrape — carry recent ledger gaps forward
-    prices = fill_price_gaps_from_ledger(prices, ledger.get(st_id, []), today, max_age_days=7)
+    scraped_prices = extract_prices(raw, reference_date=today)
+    # Record ONLY freshly observed prices to ledger so carried-forward gaps actually expire
     if not is_fallback:
-        append_today(ledger, st_id, today, prices)
+        append_today(ledger, st_id, today, scraped_prices)
     records = ledger.get(st_id, [])
+    # Don't drop fuels for one incomplete scrape — carry recent ledger gaps forward (without re-writing to ledger)
+    prices = fill_price_gaps_from_ledger(scraped_prices, records, today, max_age_days=7)
 
     sparklines = {}
     d7_deltas = {}
